@@ -1,0 +1,124 @@
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+#include <orbis/Pad.h>
+#include <orbis/libkernel.h>
+
+extern "C" {
+    int HookFunctionStart(void* hook_addr, void* func_addr, void** orig_func_addr);
+    int HookFunctionStop(void* hook_addr, void** orig_func_addr);
+}
+
+__attribute__((visibility("default"))) const char *g_pluginName = "RapidFire";
+__attribute__((visibility("default"))) const char *g_pluginDesc = "Auto rapid fire for Cross and R2";
+__attribute__((visibility("default"))) const char *g_pluginAuth = "Custom";
+__attribute__((visibility("default"))) uint32_t g_pluginVersion = 0x00000100;
+
+static void* g_orig_scePadReadState = nullptr;
+static void* g_target_scePadReadState = nullptr;
+
+static void* g_orig_scePadRead = nullptr;
+static void* g_target_scePadRead = nullptr;
+
+static bool g_rapidEnabled = false;
+static bool g_toggleLock = false;
+static uint32_t g_counter = 0;
+static const uint32_t RAPID_INTERVAL = 3;
+
+static void Notify(const char* msg) {
+    SceNotificationRequest req;
+    memset(&req, 0, sizeof(req));
+    req.type = 0;
+    req.unk3 = 0;
+    req.useIconImageUri = 1;
+    snprintf(req.message, sizeof(req.message), "%s", msg);
+    snprintf(req.iconUri, sizeof(req.iconUri), "cxml://psnotification/tex_icon_system");
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+static void ApplyRapidFire(OrbisPadData* pad) {
+    if (!pad) return;
+
+    bool toggleCombo = (pad->buttons & ORBIS_PAD_BUTTON_L1) && (pad->buttons & ORBIS_PAD_BUTTON_UP);
+    if (toggleCombo) {
+        if (!g_toggleLock) {
+            g_rapidEnabled = !g_rapidEnabled;
+            g_toggleLock = true;
+            Notify(g_rapidEnabled ? "RapidFire: ON" : "RapidFire: OFF");
+        }
+    } else {
+        g_toggleLock = false;
+    }
+
+    if (!g_rapidEnabled) return;
+
+    bool held = (pad->buttons & ORBIS_PAD_BUTTON_CROSS) || (pad->buttons & ORBIS_PAD_BUTTON_R2);
+    if (held) {
+        g_counter++;
+        bool release = ((g_counter / RAPID_INTERVAL) % 2 == 0);
+
+        if (pad->buttons & ORBIS_PAD_BUTTON_CROSS) {
+            if (release) {
+                pad->buttons &= ~ORBIS_PAD_BUTTON_CROSS;
+            }
+        }
+
+        if (pad->buttons & ORBIS_PAD_BUTTON_R2) {
+            if (release) {
+                pad->buttons &= ~ORBIS_PAD_BUTTON_R2;
+                pad->analogButtons[ORBIS_PAD_ANALOG_R2] = 0x00;
+            } else {
+                pad->analogButtons[ORBIS_PAD_ANALOG_R2] = 0xFF;
+            }
+        }
+    } else {
+        g_counter = 0;
+    }
+}
+
+extern "C" {
+    int scePadReadState_hook(int32_t handle, OrbisPadData* data) {
+        typedef int (*orig_t)(int32_t, OrbisPadData*);
+        int ret = ((orig_t)g_orig_scePadReadState)(handle, data);
+        if (ret == 0) {
+            ApplyRapidFire(data);
+        }
+        return ret;
+    }
+
+    int scePadRead_hook(int32_t handle, OrbisPadData* data, int32_t num) {
+        typedef int (*orig_t)(int32_t, OrbisPadData*, int32_t);
+        int ret = ((orig_t)g_orig_scePadRead)(handle, data, num);
+        if (ret > 0 && num > 0) {
+            ApplyRapidFire(&data[0]);
+        }
+        return ret;
+    }
+
+    __attribute__((visibility("hidden"))) int32_t module_start(size_t argc, const void *args) {
+        int padHandle = sceKernelLoadStartModule("libScePad.sprx", 0, nullptr, 0, nullptr, nullptr);
+        if (padHandle > 0) {
+            sceKernelDlsym(padHandle, "scePadReadState", &g_target_scePadReadState);
+            sceKernelDlsym(padHandle, "scePadRead", &g_target_scePadRead);
+
+            if (g_target_scePadReadState) {
+                HookFunctionStart(g_target_scePadReadState, (void*)scePadReadState_hook, &g_orig_scePadReadState);
+            }
+            if (g_target_scePadRead) {
+                HookFunctionStart(g_target_scePadRead, (void*)scePadRead_hook, &g_orig_scePadRead);
+            }
+        }
+        return 0;
+    }
+
+    __attribute__((visibility("hidden"))) int32_t module_stop(size_t argc, const void *args) {
+        if (g_target_scePadReadState) {
+            HookFunctionStop(g_target_scePadReadState, &g_orig_scePadReadState);
+        }
+        if (g_target_scePadRead) {
+            HookFunctionStop(g_target_scePadRead, &g_orig_scePadRead);
+        }
+        return 0;
+    }
+}
